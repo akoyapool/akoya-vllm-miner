@@ -1,0 +1,16 @@
+# Core runtime dependencies (mirrors [project].dependencies in pyproject.toml).
+blake3>=1.0.0
+grpcio>=1.80.0
+httpx>=0.28.0
+numpy>=2.0.0
+prometheus-client>=0.20.0
+protobuf>=6.31.1
+
+# vLLM serving stack (mirrors the "vllm" optional-dependencies in pyproject.toml).
+# ninja is required at runtime for vLLM/FlashInfer JIT kernel compilation,
+# including MoE serving.
+compressed-tensors==0.15.0.1
+fastapi==0.136.3
+ninja>=1.11.1.4
+starlette==1.2.1
+vllm==0.22.1

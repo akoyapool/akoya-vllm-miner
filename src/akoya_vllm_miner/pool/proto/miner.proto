@@ -1,0 +1,481 @@
+// V2 Edge Protocol - Main miner service definitions
+syntax = "proto3";
+package pearlpool.mining.v2;
+
+option csharp_namespace = "PearlPool.Proto.V2";
+
+// ─── Entry Points ───────────────────────────────────────────────────────────
+
+service MinerService {
+  // First call from a new miner. Issues miner_id + SessionToken.
+  // NOTE: miner_id is the Edge MinerInstanceId on the wire. The name is kept
+  // for protocol compatibility until the proto can be renamed.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+
+  // Main bidi stream. Miner sends MinerEvent (first message must be
+  // AuthEvent); server sends PoolEvent (first message is a JobAssignment).
+  rpc MiningStream(stream MinerEvent) returns (stream PoolEvent);
+
+  // Alternative entry point for a miner with a live session token.
+  // Returns current job without consuming a registration slot.
+  rpc Resume(ResumeRequest) returns (ResumeResponse);
+
+  // Useful-vLLM inference plane. Authenticates with the same session token as
+  // MiningStream, then advertises loaded runtime/model state and streams
+  // inference request lifecycle events.
+  rpc MinerInferenceStream(stream MinerInferenceEvent)
+      returns (stream EdgeInferenceEvent);
+}
+
+// ─── Register ───────────────────────────────────────────────────────────────
+
+message RegisterRequest {
+  bytes   miner_id        = 1;  // Edge MinerInstanceId. Empty for first register; server assigns.
+  string  identity_key    = 2;  // Optional: previously-issued long-lived re-claim key
+  string  wallet_address  = 3;
+  string  worker_name     = 4;
+  repeated GpuCard gpu_cards = 5;  // One miner process, many GPUs
+  double  claimed_total_hashrate = 6;  // From client speed-test. 0 = unknown
+  string  miner_version   = 7;
+  string  git_sha         = 8;
+  uint32  protocol_version = 9; // 2 = current miner, 3 = useful vLLM miner
+  uint32  k               = 10; // Miner's claimed K parameter
+  UsefulMinerCapabilities useful_capabilities = 11; // Required for protocol_version = 3
+  string  miner_name      = 12; // Optional operator/display label; not persisted yet
+}
+
+message GpuCard {
+  string uuid     = 1;  // GPU UUID for hardware fingerprinting
+  string model    = 2;  // e.g. "RTX 4090", "H100"
+  uint32 index    = 3;  // Local device index
+  double hashrate = 4;  // Per-card claimed hashrate
+}
+
+message RegisterResponse {
+  bool    success         = 1;
+  bytes   miner_id        = 2;  // 16 B Edge MinerInstanceId assigned by server
+  string  session_token   = 3;  // HMAC token, 4h TTL
+  string  identity_key    = 4;  // Issued on first register; echoed on reclaim
+  uint32  initial_difficulty_nbits = 5;  // From claimed hashrate or pool estimate
+  bytes   pool_id         = 6;  // Pool identifier hash (32 B)
+  string  error_message   = 7;  // Non-empty on failure
+}
+
+message UsefulMinerCapabilities {
+  repeated UsefulModelCapability models = 1;
+  string native_library_version = 2;
+  string cuda_arch = 3;
+  uint64 gpu_memory_bytes = 4;
+  uint32 max_context_tokens = 5;
+  uint32 max_batch_tokens = 6;
+  uint32 adapter_version = 7;
+  uint32 adapter_q = 8;
+}
+
+message UsefulModelCapability {
+  string model_id = 1;
+  string model_revision = 2;
+  repeated string layer_ids = 3;
+  // Optional MoE model shape. Dense/non-MoE useful mining MUST advertise 0/0.
+  // MoE useful mining MUST advertise both values non-zero with moe_top_k < moe_e.
+  uint32 moe_e = 4;
+  uint32 moe_top_k = 5;
+}
+
+// ─── Resume ─────────────────────────────────────────────────────────────────
+
+message ResumeRequest {
+  bytes   miner_id        = 1;  // Edge MinerInstanceId
+  string  session_token   = 2;
+  bytes   last_seen_job_id = 3; // Optional: server can re-push if stale
+}
+
+message ResumeResponse {
+  bool    success         = 1;
+  string  error_message   = 2;
+  // Current job context — miner resumes immediately
+  bytes   sigma           = 3;
+  uint32  target_nbits    = 4;
+  uint32  network_target_nbits = 5;
+  int64   block_height    = 6;
+  bytes   job_id          = 7;  // 16 B UUID
+  // Refreshed session token (extends TTL)
+  string  session_token_refreshed = 8;
+  // Edge-issued work seed. V2 miners use this as a synthetic B expansion seed.
+  // V3 useful-vLLM miners treat the same bytes as an opaque pool binding seed
+  // used for A-challenge/A-audit derivation. Mirrors JobAssignment.b_seed so
+  // the miner's resume warm-start path has the same anti-theft input as
+  // MiningStream jobs. 32 B when sigma is present; empty when no snapshot is
+  // cached on this pod. Treat as opaque.
+  bytes   b_seed          = 9;
+  // Pool-recommended K for audit_proof v1 (0 = audits disabled). Mirrors
+  // JobAssignment.audit_k.
+  uint32  audit_k         = 10;
+  UsefulJob useful_job    = 11; // Present for protocol_version = 3 resumes
+}
+
+// ─── MiningStream ────────────────────────────────────────────────────────────
+
+// Miner → Pool
+message MinerEvent {
+  uint64 seq = 1;  // Monotonically increasing; enables ordering/replay detection
+  oneof event {
+    AuthEvent        auth        = 2;  // First message; presents session token
+    ShareSubmission  share       = 3;
+    Heartbeat        heartbeat   = 4;
+    PingEvent        ping        = 5;
+  }
+}
+
+// Pool → Miner
+message PoolEvent {
+  uint64 seq = 1;
+  oneof event {
+    JobAssignment    job         = 2;
+    ShareResult      share_result = 3;
+    DifficultyAdjust vardiff     = 4;
+    PongEvent        pong        = 5;
+    PoolError        error       = 6;
+    ReconnectHint    reconnect   = 7;  // Server-initiated graceful reconnect
+  }
+}
+
+// ─── Auth ────────────────────────────────────────────────────────────────────
+
+message AuthEvent {
+  bytes   miner_id      = 1;  // Edge MinerInstanceId
+  string  session_token = 2;
+  // OR: if no token, trigger re-registration flow
+  RegisterRequest register = 3;
+}
+
+// ─── Job ─────────────────────────────────────────────────────────────────────
+
+// JobAssignment carries the pool-issued work seed for this miner/job. V2
+// miners expand synthetic B from b_seed deterministically (BLAKE3-XOF). V3
+// useful-vLLM miners use the same wire field as an opaque pool_seed to derive
+// Akoya A-challenge rows. All miners echo b_seed in ShareSubmission;
+// mismatches are rejected.
+message JobAssignment {
+  bytes   job_id              = 1;   // 16 B UUID
+  bytes   sigma               = 2;   // Incomplete block header bytes
+  uint32  target_nbits        = 3;   // Per-miner vardiff target
+  uint32  network_target_nbits = 4;
+  int64   block_height        = 5;
+  uint32  protocol_version    = 6;   // Always 2 in V2
+  bytes   b_seed              = 7;   // 32 B per-(miner, σ) seed: V2 B seed, V3 pool_seed
+  // Number of audit-proof openings the next ShareSubmission must include.
+  // 0 = audit disabled; omit ShareSubmission.audit_proof.
+  // Range [0, 64]; values > 64 are malformed. Held stable across the σ window;
+  // never updated mid-σ. See knowledge-base/audit-proof/README.md.
+  uint32  audit_k             = 8;
+  UsefulJob useful_job        = 9; // Present for protocol_version = 3
+}
+
+message UsefulJob {
+  string model_id = 1;
+  string model_revision = 2;
+  repeated string eligible_layer_ids = 3;
+  bytes adapter_seed = 4; // 32 B Akoya pool adapter seed
+  uint32 adapter_version = 5;
+  uint32 adapter_q = 6;
+  // Assigned useful mining shape. 0/0 means dense/non-MoE; non-zero values
+  // must match the submitted config_bytes MoE trailer exactly.
+  uint32 moe_e = 7;
+  uint32 moe_top_k = 8;
+}
+
+// ─── Share ───────────────────────────────────────────────────────────────────
+
+// One message type. If the share clears network_target_nbits the pool constructs
+// and submits a block from this payload — no BlockSubmission exists in V2.
+message ShareSubmission {
+  // No client-supplied share_id: the pool dedupes by the server-recomputed
+  // jackpot hash (see Verify pipeline). Clients cannot pick the dedupe key,
+  // so they cannot replay an old accepted share or pre-claim someone else's.
+  bytes   sigma               = 2;
+  bytes   config_bytes        = 3;
+  bytes   hash_a              = 4;
+  bytes   hash_b              = 5;
+  bytes   a_slice             = 6;
+  bytes   b_slice             = 7;
+  MerkleProof a_proof         = 8;   // Typed merkle proof for the A-row commitment
+  MerkleProof b_proof         = 9;   // Typed merkle proof for the B-column commitment
+  bytes   claimed_hash        = 10;
+  uint32  claimed_difficulty_nbits = 11;
+  int32   tile_row            = 12;
+  int32   tile_col            = 13;
+  // Matrix dimensions (M = A's row count, N = B^T's row count = B's col count).
+  // The miner chooses these per its GEMM tile shape; pool needs them to
+  // reconstruct the V1 plain_proof_bincode for pearl-gateway on block-find.
+  uint32  m                   = 14;
+  uint32  n                   = 15;
+  // b_seed echoed exactly from JobAssignment or ResumeResponse for the matching
+  // sigma. V2 code treats this as a B seed; V3 code should refer to it
+  // internally as pool_seed. Shares with a mismatched or missing value are
+  // rejected.
+  bytes   b_seed              = 16;
+  // Audit-proof for B-matrix random-leaf audit. Present iff
+  // JobAssignment.audit_k > 0; absent otherwise (field default). See
+  // knowledge-base/audit-proof/README.md for the canonical scheme.
+  AuditProof audit_proof      = 17;
+  uint32 protocol_version     = 18; // Optional; defaults to session protocol when unset
+  UsefulShare useful_share    = 19; // Required for protocol_version/session protocol = 3
+  // Note: plain_proof_bincode removed - backend generates it from share components
+}
+
+message UsefulShare {
+  reserved 1, 2, 3, 4, 6, 7;
+  reserved "model_id", "model_revision", "layer_id", "adapter_fingerprint", "adapter_version", "adapter_q";
+  bytes native_signal = 5; // Useful native mining transcript/signal; verifier-owned format
+  UsefulMoeShare moe = 8; // V3 useful-vLLM MoE proof metadata; never used by V2
+}
+
+message UsefulMoeShare {
+  // Expert selected by the native MoE hit. B proof row indices remain global
+  // over the stacked expert weights; this index lets the verifier/backend
+  // recover expert-local proof coordinates for Pearl's MoE proof params.
+  uint32 expert_index = 1;
+  // Per-expert exclusive routing ends, length = MoE e. Last value must equal
+  // M * top_k from the submitted config.
+  repeated uint32 routing_end_offsets = 2;
+  // Merkle root of the flattened int32 routing_data tensor, keyed by job_key.
+  bytes routing_hash = 3;
+  // Merkle proof over routing_data. The verifier opens the inner A rows for
+  // expert_index and checks they map to the submitted outer A row indices.
+  MerkleProof routing_proof = 4;
+}
+
+// Random-leaf audit of the per-(miner instance, σ) B-Merkle tree. Verifies on every
+// share that the miner did the BLAKE3-XOF expansion + keyed Merkle build for
+// K random leaves of B, against share.HashB.
+//
+// Wire layout: a single flat byte buffer. For each i in [0..K) (ascending),
+// the leaf-to-root sibling hashes for audit_idx[i], packed as `levels` 32-byte
+// hashes (leaf-side first). No per-opening framing, no length prefix.
+// Total length must equal K * levels * 32 where levels = log2(total_leaves)
+// from BProof.TotalLeaves (power-of-two enforced in v1).
+//
+// Audit indices are derived deterministically on both sides via
+// BLAKE3-XOF("akoya-audit-v1" ‖ claimed_hash ‖ b_seed ‖ uint32_le(K)).
+message AuditProof {
+  bytes siblings = 1;
+}
+
+// Typed BLAKE3 merkle proof. Replaces V1's bincode-encoded MerkleProofData.
+// All chunk/sibling byte arrays are fixed-size (1024 B leaf chunks per BLAKE3
+// spec, 32 B sibling hashes) — the receiver MUST reject any element that
+// doesn't match.
+message MerkleProof {
+  repeated bytes  leaf_data    = 1;  // Each entry is exactly 1024 bytes (BLAKE3 chunk).
+  repeated uint32 leaf_indices = 2;  // Strictly increasing; one per leaf_data entry.
+  uint32          total_leaves = 3;  // 2^k for the original tree.
+  repeated bytes  siblings     = 4;  // Each entry is exactly 32 bytes (BLAKE3 digest).
+}
+
+message ShareResult {
+  // 32 B BLAKE3 jackpot hash the pool recomputed for the matching submission.
+  // Use this for log correlation; if a result arrives with a hash you didn't
+  // submit, treat the connection as compromised. (Replaces the V1 client-chosen
+  // share_id, which was a replay surface — see v2-edge-architecture §3.5.)
+  bytes   computed_hash = 1;
+  bool    accepted      = 2;
+  string  outcome       = 3;   // "Accepted", "Duplicate", "Stale", "Invalid", etc.
+  string  message       = 4;
+  bool    is_block_find = 5;
+}
+
+// ─── Vardiff ─────────────────────────────────────────────────────────────────
+
+message DifficultyAdjust {
+  uint32  new_target_nbits    = 1;
+  string  reason              = 2;  // "increase", "decrease", "initial"
+  double  measured_hashrate   = 3;  // Pool's view of miner performance
+}
+
+// ─── Housekeeping ────────────────────────────────────────────────────────────
+
+message Heartbeat {
+  int64   timestamp         = 1;
+  repeated PerGpuHashrate gpu_hashrates = 2;  // Per-card performance metrics
+  uint64  sequence_number   = 3;  // Miner's sequence number for ordering
+  double  current_hashrate  = 4;  // Total hashrate across all GPUs
+  double  latency          = 5;  // Round-trip latency in ms (optional)
+}
+
+message PerGpuHashrate {
+  string  gpu_uuid    = 1;
+  double  hashrate_5m = 2;
+  uint32  shares_5m   = 3;
+}
+
+message PingEvent {
+  int64 timestamp = 1;
+}
+
+message PongEvent {
+  int64 timestamp = 1;
+}
+
+message PoolError {
+  string code     = 1;
+  string message  = 2;
+  bool   fatal    = 3;  // If true, miner should close stream
+}
+
+message ReconnectHint {
+  int32  wait_seconds = 1;  // Jittered delay before reconnect
+  string reason       = 2;  // "pod_drain", "maintenance", etc.
+}
+
+// ─── Miner Inference Stream ────────────────────────────────────────────────
+
+// Miner → Edge
+message MinerInferenceEvent {
+  uint64 seq = 1;
+  oneof kind {
+    InferenceHello hello = 2;
+    InferenceHeartbeat heartbeat = 3;
+    InferenceTextDelta text_delta = 4;
+    InferenceProgress progress = 5;
+    InferenceArtifact artifact = 6;
+    InferenceUsage usage = 7;
+    InferenceFinished finished = 8;
+    InferenceError error = 9;
+  }
+}
+
+// Edge → Miner
+message EdgeInferenceEvent {
+  uint64 seq = 1;
+  oneof kind {
+    InferenceAccepted accepted = 2;
+    InferenceRequest request = 3;
+    InferenceCancel cancel = 4;
+    InferenceRejected rejected = 5;
+  }
+}
+
+message InferenceHello {
+  string session_token = 1;
+  uint32 mining_protocol_version = 2;
+  uint32 inference_protocol_version = 3;
+  repeated InferenceCapability capabilities = 4;
+  repeated InferenceRuntimeSlot runtime_slots = 5;
+  string miner_runtime_name = 6;
+  string miner_runtime_version = 7;
+}
+
+message InferenceCapability {
+  string workload_type = 1;
+  string model_id = 2;
+  string model_revision = 3;
+  repeated string aliases = 4;
+  string display_name = 5;
+  string owner = 6;
+  string license = 7;
+  string runtime_name = 8;
+  string runtime_version = 9;
+  string capability_json = 10;
+}
+
+message InferenceRuntimeSlot {
+  string slot_id = 1;
+  repeated string workload_types = 2;
+  repeated string model_ids = 3;
+  uint32 max_concurrency = 4;
+  uint64 max_inflight_cost_units = 5;
+  uint64 available_cost_units = 6;
+  string topology_json = 7;
+}
+
+message InferenceHeartbeat {
+  repeated InferenceSlotHeartbeat slots = 1;
+  bool draining = 2;
+  double failure_rate = 3;
+}
+
+message InferenceSlotHeartbeat {
+  string slot_id = 1;
+  uint32 inflight_requests = 2;
+  uint32 queue_depth = 3;
+  uint64 available_cost_units = 4;
+  double avg_ttft_ms = 5;
+  double avg_prefill_tokens_per_second = 6;
+  double avg_decode_tokens_per_second = 7;
+  string health_json = 8;
+}
+
+message InferenceAccepted {
+  string edge_id = 1;
+  uint64 inference_generation = 2;
+}
+
+message InferenceRejected {
+  string code = 1;
+  string message = 2;
+}
+
+message InferenceRequest {
+  string request_id = 1;
+  string response_stream = 2;
+  string workload_type = 3;
+  string model = 4;
+  string model_revision = 5;
+  string runtime_slot_id = 6;
+  bool stream = 7;
+  string payload_json = 8;
+  uint32 payload_schema_version = 9;
+  uint64 estimated_cost_units = 10;
+  int64 deadline_unix_ms = 11;
+  string artifact_policy_json = 12;
+  string api_key_id = 13;
+  string account_id = 14;
+  string trace_id = 15;
+}
+
+message InferenceCancel {
+  string request_id = 1;
+  string reason = 2;
+}
+
+message InferenceTextDelta {
+  string request_id = 1;
+  uint64 seq = 2;
+  string content = 3;
+}
+
+message InferenceProgress {
+  string request_id = 1;
+  uint64 seq = 2;
+  string progress_json = 3;
+}
+
+message InferenceArtifact {
+  string request_id = 1;
+  uint64 seq = 2;
+  string artifact_id = 3;
+  string mime_type = 4;
+  string format = 5;
+  bytes inline_bytes = 6;
+  string uri = 7;
+  string metadata_json = 8;
+}
+
+message InferenceUsage {
+  string request_id = 1;
+  string usage_json = 2;
+}
+
+message InferenceFinished {
+  string request_id = 1;
+  string finish_reason = 2;
+  string finish_json = 3;
+}
+
+message InferenceError {
+  string request_id = 1;
+  string code = 2;
+  string message = 3;
+  string error_json = 4;
+}

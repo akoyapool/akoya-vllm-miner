@@ -1,0 +1,44 @@
+.venv/
+.akoya-run/
+.akoya-validate/
+.native/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+dist-wheel-check/
+build/
+*.whl
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+akoya-vllm-server-*.log
+*.log
+progress-*.json
+/3.12/
+/cd/
+/install/
+/python/
+/uv/
+/wheelhouse/
+/models/
+
+# Large model artifacts.
+*.safetensors
+*.bin
+*.gguf
+*.pt
+*.pth
+*.onnx
+
+# Native binaries are release artifacts, not source.
+*.so
+*.dll
+*.dylib
+*.a
+*.lib
+
+# Exception: ship the GPU library bundle in-repo for zero-config startup.
+!native/lib/*.so

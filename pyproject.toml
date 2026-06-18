@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "akoya-vllm-miner"
+version = "0.1.0"
+description = "Akoya useful-work vLLM miner for pool-backed OpenAI-compatible serving."
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "akoyapool" }]
+keywords = ["vllm", "akoya", "mining", "llm", "inference", "openai"]
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: POSIX :: Linux",
+  "Environment :: GPU :: NVIDIA CUDA",
+  "Intended Audience :: Developers",
+]
+dependencies = [
+  "blake3>=1.0.0",
+  "grpcio>=1.80.0",
+  "httpx>=0.28.0",
+  "numpy>=2.0.0",
+  "prometheus-client>=0.20.0",
+  "protobuf>=6.31.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "grpcio-tools>=1.80.0",
+  "pytest>=8.0.0",
+  "ruff>=0.8.0",
+]
+vllm = [
+  "compressed-tensors==0.15.0.1",
+  "fastapi==0.136.3",
+  "ninja>=1.11.1.4",
+  "starlette==1.2.1",
+  "vllm==0.22.1",
+]
+models = [
+  "huggingface-hub>=0.30.0",
+  "safetensors>=0.5.0",
+  "torch>=2.0.0",
+]
+
+[project.urls]
+Homepage = "https://akoyapool.com"
+Repository = "https://github.com/akoyapool/akoya-vllm-miner"
+Issues = "https://github.com/akoyapool/akoya-vllm-miner/issues"
+
+[project.scripts]
+akoya-vllm-native-preflight = "akoya_vllm_miner.native.libs:main"
+akoya-vllm-openai-server = "akoya_vllm_miner.runtime.openai_server:main"
+
+[project.entry-points."vllm.general_plugins"]
+akoya_vllm_miner = "akoya_vllm_miner.runtime.plugin:register"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "native_pearl: requires the pearl_mining native Python binding",
+  "vllm: requires vLLM and a Pearl-quantized model environment",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = [
+  "src/akoya_vllm_miner",
+  "src/vllm_miner",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
